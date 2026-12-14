@@ -46,7 +46,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: main
-      - name: Generate card from the public contribution calendar
+      - name: Generate card from the GitHub contribution calendar
+        env:
+          ACTIVITY_TOKEN: ${{ secrets.ACTIVITY_TOKEN }}
         run: python3 scripts/github_activity.py
       - name: Commit the card and its versioned README link together
         run: |
