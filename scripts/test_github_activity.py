@@ -1,5 +1,7 @@
 import unittest
-from datetime import date, datetime
+import json
+from io import BytesIO
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -7,10 +9,56 @@ from zoneinfo import ZoneInfo
 
 from github_activity import (
     CalendarParser, calculate_stats, main, prepare_readme, render_svg, render_streak_svg, validate_days,
+    fetch_days, read_authenticated_calendar,
 )
 
 
 class ActivityTests(unittest.TestCase):
+    def test_november_first_calendar_discrepancy(self):
+        start, end = date(2026, 6, 29), date(2026, 12, 13)
+        days = {start + timedelta(days=i): 1 for i in range((end - start).days + 1)}
+        days[date(2026, 11, 1)] = 0
+        self.assertEqual(calculate_stats(days, end)["current"], 42)
+        days[date(2026, 11, 1)] = 1
+        stats = calculate_stats(days, end)
+        self.assertEqual(stats["current"], 168)
+        self.assertEqual(stats["current_start"], start)
+
+    def test_authenticated_calendar_reads_exact_counts(self):
+        day = date(2025, 11, 1)
+        payload = {"data": {"viewer": {"login": "someone",
+            "contributionsCollection": {"contributionCalendar": {"weeks": [
+                {"contributionDays": [
+                    {"date": str(day), "contributionCount": 1},
+                    {"date": "2025-11-02", "contributionCount": 0},
+                ]}
+            ]}}
+        }}}
+        with patch("github_activity.urlopen", return_value=BytesIO(json.dumps(payload).encode())) as request:
+            self.assertEqual(read_authenticated_calendar("someone", day, day, "test-token"), {day: 1})
+        self.assertEqual(request.call_args.args[0].get_header("Authorization"), "Bearer test-token")
+
+    def test_graphql_error_does_not_become_zero_contributions(self):
+        payload = {"errors": [{"message": "Not authorized"}]}
+        day = date(2025, 11, 1)
+        with patch("github_activity.urlopen", return_value=BytesIO(json.dumps(payload).encode())):
+            with self.assertRaisesRegex(ValueError, "GraphQL calendar returned errors"):
+                read_authenticated_calendar("someone", day, day, "test-token")
+
+    def test_authenticated_fetch_does_not_fall_back_to_public(self):
+        day = date(2025, 11, 1)
+        with patch("github_activity.read_authenticated_calendar", side_effect=ValueError("Invalid token")), \
+             patch("github_activity.read_calendar") as public:
+            with self.assertRaisesRegex(ValueError, "Invalid token"):
+                fetch_days("someone", day, day, "test-token")
+            public.assert_not_called()
+
+    def test_fetch_selects_authenticated_calendar_when_token_is_set(self):
+        day = date(2025, 11, 1)
+        with patch("github_activity.read_authenticated_calendar", return_value={day: 1}) as authenticated:
+            self.assertEqual(fetch_days("someone", day, day, "test-token"), {day: 1})
+        authenticated.assert_called_once_with("someone", day, day, "test-token")
+
     def test_today_without_a_contribution_preserves_yesterdays_streak(self):
         days = {date(2026, 9, 7): 4, date(2026, 9, 8): 6, date(2026, 9, 9): 0}
         stats = calculate_stats(days, date(2026, 9, 9))
