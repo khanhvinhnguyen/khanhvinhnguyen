@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a dependency-free profile card from GitHub's public contribution calendar."""
+"""Build a dependency-free profile card from GitHub contribution calendars."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -81,6 +81,7 @@ def read_calendar(username: str, start: date, end: date):
     request = Request(url, headers={
         "User-Agent": f"{username}-profile-activity/1.0",
         "Accept": "text/html", "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
     })
     for attempt in range(3):
         try:
@@ -101,6 +102,71 @@ def read_calendar(username: str, start: date, end: date):
     raise RuntimeError("Unable to read GitHub contributions")
 
 
+GRAPHQL_URL = "https://api.github.com/graphql"
+CALENDAR_QUERY = """
+query Calendar($from: DateTime!, $to: DateTime!) {
+  viewer {
+    login
+    contributionsCollection(from: $from, to: $to) {
+      contributionCalendar {
+        weeks { contributionDays { date contributionCount } }
+      }
+    }
+  }
+}
+"""
+
+
+def read_authenticated_calendar(username: str, start: date, end: date, token: str):
+    # GitHub supplies calendar dates. Do not shift individual dates to local time.
+    until = min(
+        datetime.fromisoformat(f"{end.isoformat()}T23:59:59+00:00"),
+        datetime.now(timezone.utc),
+    )
+    if until.date() < start:
+        return {}
+    body = json.dumps({
+        "query": CALENDAR_QUERY,
+        "variables": {
+            "from": f"{start.isoformat()}T00:00:00Z",
+            "to": until.isoformat(),
+        },
+    }).encode("utf-8")
+    request = Request(GRAPHQL_URL, data=body, headers={
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": f"{username}-profile-activity/1.0",
+    })
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=20) as response:
+                payload = json.load(response)
+            if payload.get("errors"):
+                raise ValueError("GitHub GraphQL calendar returned errors; keeping the existing card")
+            viewer = payload["data"]["viewer"]
+            if viewer["login"].casefold() != username.casefold():
+                raise ValueError("ACTIVITY_TOKEN must belong to ACTIVITY_USERNAME")
+            result = {}
+            for week in viewer["contributionsCollection"]["contributionCalendar"]["weeks"]:
+                for entry in week["contributionDays"]:
+                    day = date.fromisoformat(entry["date"])
+                    if not start <= day <= end:
+                        continue
+                    if day in result:
+                        raise ValueError(f"Duplicate calendar date: {day}")
+                    result[day] = entry["contributionCount"]
+            return result
+        except HTTPError as error:
+            if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise
+        except (URLError, TimeoutError):
+            if attempt == 2:
+                raise
+        time.sleep(2 ** attempt)
+    raise RuntimeError("Unable to read authenticated GitHub contributions")
+
+
 def validate_days(days, start: date, today: date):
     result = {day: count for day, count in days.items() if start <= day <= today}
     for day in date_range(start, today):
@@ -114,12 +180,17 @@ def validate_days(days, start: date, today: date):
     return dict(sorted(result.items()))
 
 
-def fetch_days(username: str, start: date, today: date):
+def fetch_days(username: str, start: date, today: date, token: str = ""):
     windows = [(max(start, date(year, 1, 1)), min(today, date(year, 12, 31)))
                for year in range(start.year, today.year + 1)]
     days = {}
+    def read_window(window):
+        if token:
+            return read_authenticated_calendar(username, *window, token)
+        return read_calendar(username, *window)
+
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for calendar in pool.map(lambda window: read_calendar(username, *window), windows):
+        for calendar in pool.map(read_window, windows):
             days.update(calendar)
     return validate_days(days, start, today)
 
@@ -176,7 +247,13 @@ def main():
     now = datetime.now(ZoneInfo(os.getenv("ACTIVITY_TIMEZONE", "Asia/Ho_Chi_Minh")))
     if start > now.date():
         raise ValueError("Activity start date cannot be in the future")
-    days = fetch_days(username, start, now.date())
+    token = os.getenv("ACTIVITY_TOKEN", "").strip()
+    report_path = ROOT / "assets/github-activity.json"
+    if not token and report_path.exists():
+        previous = json.loads(report_path.read_text(encoding="utf-8"))
+        if previous.get("source") == GRAPHQL_URL:
+            raise ValueError("ACTIVITY_TOKEN is missing; refusing to replace authenticated calendar with public data")
+    days = fetch_days(username, start, now.date(), token)
     stats = calculate_stats(days, now.date())
     svg = render_svg(username, days, stats, start, now, os.getenv("ACTIVITY_DISPLAY_NAME", username))
     streak_svg = render_streak_svg(username, days, stats, start, now)
@@ -184,7 +261,8 @@ def main():
     readme = prepare_readme(readme_path.read_text(), username, svg, streak_svg)
     report = {
         "username": username, "updated_at": now.isoformat(),
-        "timezone": str(now.tzinfo), "source": f"https://github.com/users/{username}/contributions",
+        "timezone": str(now.tzinfo),
+        "source": GRAPHQL_URL if token else f"https://github.com/users/{username}/contributions",
         "coverage": {"from": str(start), "to": str(now.date())},
         "stats": stats,
         "days": {str(day): count for day, count in days.items()},
